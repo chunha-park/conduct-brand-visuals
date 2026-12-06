@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title></title>
+<style>*{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;overflow:hidden;background:#1A1011}#tile{position:fixed;inset:0;overflow:hidden}canvas{display:block;width:100%;height:100%}.collage{display:grid}.rect{position:relative;min-width:0;min-height:0;overflow:hidden}</style>
+</head>
+<body>
+<div id="tile"></div>
+<script>
+var PALETTE = {"plum":"#1A1011","ink":"#1C1614","burnt":"#953719","sienna":"#CF673A","accent":"#F04912","cream":"#F8E1C6","sand":"#F3E8D1","tan":"#E5CEAD","white":"#FFFEFB","blush":"#F8F3ED","ground":"#2C2421"};
+var LOOP = 16;
+var VISUAL = {"k":"collage","cols":"1fr 2fr","rows":"2fr 1fr","cells":[{"area":"1 / 1 / 3 / 2","v":{"k":"stipple","form":2,"view":[-0.42,0.2,1.7,0],"cell":1.3,"gain":1.25}},{"area":"1 / 2 / 2 / 3","v":{"k":"field","def":{"bg":"#1A1011","seed":1.7,"lights":[{"c":"#953719","x":0.78,"y":0.7,"rx":0.78,"ry":0.46,"a":0.5,"s":1},{"c":"#CF673A","x":0.9,"y":0.8,"rx":0.44,"ry":0.25,"a":0.5,"s":0.9},{"c":"#F8E1C6","x":1.02,"y":0.92,"rx":0.27,"ry":0.15,"a":0.5,"s":0.9}]},"lines":{"d":"fans","ink":"pale","a":0.42}}},{"area":"2 / 2 / 3 / 3","v":{"k":"field","def":{"bg":"#F04912","lights":[],"grain":0.9},"lines":null}}]};
+var STUDIES = {};
+var NEON = {};
+// Three forms drawn only in coarse grain: each returns how much key light and how much warm light a point receives.
+var STIPPLE_FS = `#version 300 es
+precision highp float;
+uniform vec2 u_res; uniform float u_t; uniform float u_frame; uniform int u_form; uniform vec4 u_view; uniform float u_cell;
+uniform vec3 u_bg; uniform vec3 u_dot; uniform vec3 u_warm; uniform float u_gain;
+out vec4 o;
+const float TAU = 6.2831853; const float LOOP = 24.;
+float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}
+float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}
+float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(h12(i),h12(i+vec2(1,0)),f.x),mix(h12(i+vec2(0,1)),h12(i+vec2(1,1)),f.x),f.y);}
+float sn(vec2 p){return vn(p)*2.-1.;}
+mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,-s,s,c);}
+
+// 0: a great arc of blades, each turning on its long axis; loose at the inner rim, in step at the outer
+vec2 blades(vec2 p, float ph){
+  vec2 c = vec2(-0.30, -2.02); vec2 d = p - c; float r = length(d); float th = atan(d.x, d.y);
+  float R0 = 1.60, R1 = 2.66; float rr = (r - R0)/(R1 - R0);
+  float x = th*84.; float i = floor(x); float f = fract(x);
+  float wave = sin(i*0.15 - ph*TAU*2. + rr*1.7);
+  float own = sin(i*2.399 + ph*TAU*(1. + floor(h11(i)*3.)) + h11(i + 7.)*TAU);
+  float order = smoothstep(0.0, 0.72, rr + 0.22*sin(i*0.07 + 1.));
+  float a = 0.82*mix(own, wave, order);
+  float wid = abs(cos(a))*0.90 + 0.04;
+  float e = abs(f - .5)*2.;
+  float aa = fwidth(x)*1.5;
+  float on = 1. - smoothstep(wid - aa, wid + aa, e);
+  float l0 = 0.07*h11(i + 3.), l1 = 1. - 0.05*h11(i + 11.);
+  float inR = smoothstep(l0, l0 + .004, rr)*(1. - smoothstep(l1 - .004, l1, rr));
+  vec2 et = vec2(d.y, -d.x)/r;
+  vec3 L = normalize(vec3(-0.82, 0.30, 0.46));
+  float lt = dot(L.xy, et);
+  float lum = max(0., sin(a)*lt + cos(a)*L.z);
+  lum = pow(lum, 1.25)*(0.72 + 0.28*(1. - e));
+  // shade from the neighbour: a blade turned toward the light throws a strip of shadow onto the next
+  float sgn = sign(lt); float nb = sgn > 0. ? f : 1. - f;
+  lum *= mix(1., smoothstep(0.0, 0.5, nb + 0.25 - 0.35*abs(sin(a))), 0.55);
+  float warm = pow(max(0., -sin(a)*lt + 0.15*cos(a)), 2.)*0.75*smoothstep(1.0, 0.2, rr);
+  return vec2(lum, warm)*on*inR;
+}
+
+// 1: a sheet seen low and close: crossing ripples at the left settle into rows of separate bars that slide as one
+float sheetH(vec2 q, float ph, out float b){
+  float a = TAU*ph;
+  b = smoothstep(-1.2, 1.1, q.x*0.9 - (q.y - 2.1)*0.3);
+  float h1 = (sin(length(q - vec2(-2.9, 1.0))*7.2 - a*2.) + sin(length(q - vec2(-0.6, 5.6))*5.4 + a) + sin(dot(q, vec2(.62, .78))*6.3 - a) + 1.3*sn(q*1.25 + vec2(cos(a), sin(a))*.3))/4.3;
+  float rows = q.y*9.; float ri = floor(rows); float rf = fract(rows);
+  float ridge = sin(rf*3.14159); ridge *= ridge;
+  float cx = q.x*3.4 + mod(ri, 2.)*.5 + ph; float cf = fract(cx);
+  float bar = smoothstep(0.05, 0.13, cf)*(1. - smoothstep(0.87, 0.95, cf));
+  bar = mix(1., bar, smoothstep(.5, .92, b));
+  float h2 = ridge*bar;
+  return mix(h1*.5 + .5, h2*1.05, b);
+}
+vec2 sheet(vec2 p, float ph){
+  float z = 1./(1.22 - p.y*1.2); vec2 q = vec2(p.x*z*1.55, z*2.0);
+  float b; float h = sheetH(q, ph, b);
+  float e = 0.012; float bx; float hx = sheetH(q + vec2(e, 0.), ph, bx); float hy = sheetH(q + vec2(0., e), ph, bx);
+  float amp = 0.10;
+  vec3 N = normalize(vec3(-(hx - h)/e*amp, -(hy - h)/e*amp, 1.));
+  vec3 L = normalize(vec3(-0.86, 0.16, 0.36));
+  float lum = max(0., dot(N, L));
+  float sh = 1.;
+  for(int i = 1; i <= 7; i++){ float s = float(i)*0.03; float hh = sheetH(q + L.xy*s/length(L.xy), ph, bx);
+    sh = min(sh, 1. - smoothstep(0., 0.035, (hh - h)*amp - s*0.40)); }
+  lum = pow(lum, 1.15)*1.5*mix(0.12, 1., sh);
+  float edge = q.x + 2.55 + 0.45*sin(q.y*1.2 + 1.) + 0.12*sin(q.y*4.1);
+  float mask = smoothstep(0., .015, edge)*smoothstep(3.6, 2.5, q.y);
+  float warm = max(0., dot(N, normalize(vec3(0.8, -0.3, 0.3))))*0.5*(1. - sh*0.6)*smoothstep(0.2, 2.2, q.x);
+  return vec2(lum, warm)*mask;
+}
+
+// 2: a broad band of cords that twists once across the frame: loose strands at one end, drawn tight and parallel at the other
+vec2 cords(vec2 p, float ph){
+  float a = TAU*ph;
+  mat2 R = rot(-0.66); p = R*p; float x = p.x;
+  float cy = 0.13*sin(x*1.8 + 0.5 + 0.30*sin(a)) + 0.035*sin(x*4.2 - a);
+  float tw = x*1.5 + 0.55 + 0.40*sin(a + x*0.7);
+  float face = cos(tw);
+  float hw = 0.58*(0.012 + 0.988*abs(face));
+  float v = (p.y - cy)/hw;
+  float n = 46.; float cv = (v*.5 + .5)*n; float i = floor(cv);
+  float loose = smoothstep(0.35, -0.95, x);
+  float f = fract(cv)*2. - 1.;
+  f += loose*0.55*sin(x*8. + i*2.4 + a*(1. + mod(i, 3.)));
+  float cw = mix(0.92, 0.56, loose);
+  float aa = fwidth(cv)*2.2;
+  float on = (1. - smoothstep(cw - aa, cw + aa, abs(f)))*(1. - smoothstep(1. - fwidth(v)*1.5, 1., abs(v)));
+  float nx = clamp(f/cw, -1., 1.); float nz = sqrt(max(0., 1. - nx*nx));
+  vec3 Nr = vec3(0., sin(tw), cos(tw)); if(Nr.z < 0.) Nr = -Nr;
+  vec3 N = normalize(Nr*nz + vec3(0., 1., 0.)*nx*(0.35 + 0.65*abs(face)));
+  vec3 L = normalize(vec3(-0.80, 0.34, 0.44)); L.xy = R*L.xy;
+  float lum = pow(max(0., dot(N, L)), 1.1)*1.5;
+  lum *= 0.40 + 0.60*smoothstep(-1., 0.5, v*clamp(sin(tw)*2.5, -1., 1.));
+  float turn = smoothstep(0.02, 0.42, abs(face));   // the band fades as it turns edge-on, so the twist has no seam
+  lum *= 0.55 + 0.75*vn(vec2(x*1.5 + 3. + 0.4*sin(a), i*0.13 + 0.4*cos(a)));
+  float warm = pow(max(0., dot(N, normalize(vec3(0.5, -0.75, 0.35)))), 2.)*0.6;
+  return vec2(lum, warm)*on*turn;
+}
+
+void main(){
+  vec2 fc = gl_FragCoord.xy; float unit = min(u_res.x, u_res.y);
+  vec2 p = (fc - .5*u_res)/unit; p = rot(u_view.w)*p/u_view.z + u_view.xy;
+  float ph = fract(u_t/LOOP);
+  vec2 lw = u_form == 0 ? blades(p, ph) : (u_form == 1 ? sheet(p, ph) : cords(p, ph));
+  float L = clamp(lw.x*u_gain, 0., 1.); float W = clamp(lw.y*u_gain, 0., 1.);
+  // coarse grain: the light sets how likely a grain is to be exposed; part of the grain holds still and part is redrawn on every frame of film
+  vec2 cell = floor(fc/u_cell);
+  float g1 = mix(h12(cell*1.31 + 3.7), h12(cell + u_frame*13.7), 0.45);
+  vec2 c2 = floor(fc/(u_cell*2.) + 31.);
+  float g2 = mix(h12(c2*1.7 + 9.1), h12(c2 + u_frame*7.3), 0.45);
+  float g = mix(g1, g2, 0.3);
+  float dens = clamp(pow(L, 0.85)*0.96 + W*0.55, 0., 1.);
+  float k = smoothstep(g - 0.30, g + 0.30, dens*1.12 - 0.06);
+  vec3 dc = mix(u_dot, u_warm*1.5, clamp(W*1.5/(L + W*1.5 + 1e-3), 0., 1.));
+  vec3 col = u_bg + dc*k*(0.07 + 0.21*L + 0.20*W);
+  col += (h12(fc + u_frame*5.) - .5)*0.004;
+  o = vec4(pow(max(col, 0.), vec3(1./2.2)), 1.);
+}`;
+
+// Fine line drawings on whole-number proportions (1:2, 2:3, 3:4). Each takes u, its place in the loop from 0 to 1, and is the same picture at 0 and at 1.
+var Lines = (function(){
+  var TAU = Math.PI*2;
+  function circle(x, cx, cy, r){ x.beginPath(); x.arc(cx, cy, Math.abs(r), 0, TAU); x.stroke(); }
+  function seg(x, ax, ay, bx, by){ x.beginPath(); x.moveTo(ax, ay); x.lineTo(bx, by); x.stroke(); }
+  function dot(x, cx, cy, r){ x.beginPath(); x.arc(cx, cy, r, 0, TAU); x.fill(); }
+  function fr(v){ return v - Math.floor(v); }
+  // a swing between -1 and 1 that is not a plain sine: it leaves quickly, returns slowly and hesitates once on the way
+  var N = 2048, TAB = (function(){ var g = [], mx = 0, i; for(i = 0; i < N; i++){ var a = i/N*TAU; g[i] = Math.sin(a) + 0.34*Math.sin(2*a + 1.2) + 0.12*Math.sin(3*a + 0.4); mx = Math.max(mx, Math.abs(g[i])); } for(i = 0; i < N; i++) g[i] /= mx; return g; })();
+  function tab(p){ p = fr(p)*N; var i = Math.floor(p), f = p - i; return TAB[i % N]*(1 - f) + TAB[(i + 1) % N]*f; }
+  function swing(u, sp, v){
+    if(sp._s == null){ var v0 = v == null ? Math.sin(sp.A0) : v, up = Math.cos(sp.A0) > 0, best = 0, bd = 9; for(var i = 0; i < N; i++){ var d = Math.abs(TAB[i] - v0), rising = TAB[(i + 1) % N] > TAB[i]; if(rising === up && d < bd){ bd = d; best = i; } } sp._s = best/N; }
+    return tab(sp._s + u*(sp.sw || 1));
+  }
+  var D = {
+    // two fans of rays, 24 and 36, from points a third of the way in from opposite edges; they sweep past each other at one speed
+    fans: function(x, W, H, u, s, o, sp){
+      var far = (W + H)*1.6;
+      [[-0.08*W, H*(1/3), 24, 1, -0.62, 0.62, 2], [1.08*W, H*(2/3), 36, -1, Math.PI - 0.62, Math.PI + 0.62, 3]].forEach(function(f){
+        var n = f[2], step = (f[5] - f[4])/n, off = fr(sp.A0/TAU + f[6]*u)*step*f[3];
+        for(var i = -1; i <= n + 1; i++){ var a = f[4] + i*step + off; if(a < f[4] - 1e-6 || a > f[5] + 1e-6) continue;
+          var k = Math.min(1, Math.min(a - f[4], f[5] - a)/step); x.globalAlpha = o.a*k;
+          seg(x, f[0], f[1], f[0] + Math.cos(a)*far, f[1] + Math.sin(a)*far); }
+      });
+    },
+    // ellipses of 3:4, stepped along a line, each turned a little more than the last; the whole run turns half a turn
+    tunnel: function(x, W, H, u, s, o, sp){
+      var n = 22, cx0 = W*0.30, cy0 = H*0.36, cx1 = W*0.74, cy1 = H*0.70, A = sp.A0 + TAU*u;
+      for(var i = 0; i < n; i++){ var k = i/(n - 1), r = s*(0.17 + 0.60*k*k + 0.12*k);
+        x.beginPath(); x.ellipse(cx0 + (cx1 - cx0)*k, cy0 + (cy1 - cy0)*k, r, r*0.75, i*0.05 + A/2, 0, TAU); x.stroke(); }
+    },
+    // one closed curve wound m against n, drawn seven times a step apart; the phase runs on until the figure meets itself again
+    weave: function(x, W, H, u, s, o, sp){
+      var m = sp.m || 2, n = sp.n || 3, A = sp.A0 + TAU*u/n;
+      var cx = W*0.5, cy = H*0.5, rx = W*0.56, ry = H*0.56;
+      for(var j = 0; j < 7; j++){ var d = A + j*0.11; x.globalAlpha = o.a*(1 - j*0.09); x.beginPath();
+        for(var i = 0; i <= 360; i++){ var th = i/360*TAU, px = cx + rx*Math.sin(m*th + d), py = cy + ry*Math.sin(n*th); if(i) x.lineTo(px, py); else x.moveTo(px, py); }
+        x.stroke(); }
+    },
+    // straight chords on a large circle, each point joined to the point 2 to 3 times as far round
+    chords: function(x, W, H, u, s, o, sp){
+      var n = 150, R = s*0.98, cx = W*0.5 + s*0.36, cy = H*0.5 + s*0.30, k0 = 2.5 + 0.5*Math.sin(sp.A0), kc = sp.kc || 2.5, ka = sp.ka || 0.5, k = kc + ka*swing(u, sp, (k0 - kc)/ka);
+      for(var i = 0; i < n; i++){ var a = i/n*TAU, b = a*k + 0.6;
+        seg(x, cx + R*Math.cos(a), cy + R*Math.sin(a), cx + R*Math.cos(b), cy + R*Math.sin(b)); }
+    },
+    // a grid whose lines fall at 1/2, 1/3, 1/4 ... of the frame, bent by one swell that travels round under it
+    harmonic: function(x, W, H, u, s, o, sp){
+      var A = sp.A0 + TAU*u, e = 0.035*(Math.sin(2*TAU*u + 1) - Math.sin(1));
+      var bx = W*(0.55 + 0.16*Math.cos(A) + e), by = H*(0.5 + 0.18*Math.sin(A) - e*0.6), br = s*0.46, amp = s*0.05;
+      function warp(px, py){ var dx = px - bx, dy = py - by, g = Math.exp(-(dx*dx + dy*dy)/(br*br)); return [px + dx/br*amp*g*2, py + dy/br*amp*g*2]; }
+      for(var n = 1; n <= 26; n++){
+        var gx = W*(1 - 1/(1 + (n - 1)*0.42)), gy = H/(1 + (n - 1)*0.42), p, i;
+        x.beginPath(); for(i = 0; i <= 60; i++){ p = warp(gx, H*i/60); if(i) x.lineTo(p[0], p[1]); else x.moveTo(p[0], p[1]); } x.stroke();
+        x.beginPath(); for(i = 0; i <= 60; i++){ p = warp(W*i/60, gy); if(i) x.lineTo(p[0], p[1]); else x.moveTo(p[0], p[1]); } x.stroke();
+      }
+    },
+    // quarter arcs from two opposite corners, their steps 2 to 3; both sets open outward at one speed
+    arcs: function(x, W, H, u, s, o, sp){
+      var q = s*0.062*(1 + 0.035*Math.sin(sp.A0)), v = s*0.062*1.5*(1 + 0.035*Math.sin(sp.A0))*(1 + 0.035*Math.cos(sp.A0)), f1 = fr(3*u), f2 = fr(2*u), i;
+      for(i = f1 > 0 ? 0 : 1; i <= 30; i++){ circle(x, -0.04*W, H*1.04, (i + f1)*q); }
+      for(i = f2 > 0 ? 0 : 1; i <= 20; i++){ circle(x, W*1.04, -0.04*H, (i + f2)*v); }
+    },
+    // dotted rings of radius 2, 3, 4 and 6, each carrying one node, joined in order, all inside the frame for the whole loop.
+    // The two inner nodes lap at 2 turns and 1; the third sweeps the long arc of its ring that the frame holds; the outer node anchors the line and rocks a little on its ring.
+    orbits: function(x, W, H, u, s, o, sp){
+      var cx = W*0.40, cy = H*0.58, q = s*0.115, rad = [2, 3, 4, 6], pts = [], DEG = Math.PI/180;
+      var a2 = -0.5 + sp.A0*6 + TAU*u*2, a3 = -0.5 + sp.A0*4 + TAU*u;
+      var a0 = -0.5 + sp.A0*3; a0 = Math.atan2(Math.sin(a0), Math.cos(a0));
+      var a4 = -42*DEG + 95*DEG*swing(u, sp, (a0 + 42*DEG)/(95*DEG));
+      var a6 = -43*DEG + 4*DEG*(tab(u + 0.3) - tab(0.3));
+      x.setLineDash([o.lw*1.6, o.lw*4.2]);
+      rad.forEach(function(r){ circle(x, cx, cy, r*q); });
+      x.setLineDash([]);
+      [a2, a3, a4, a6].forEach(function(a, i){ pts.push([cx + rad[i]*q*Math.cos(a), cy + rad[i]*q*Math.sin(a)]); });
+      x.globalAlpha = o.a*0.75; x.beginPath(); pts.forEach(function(p, i){ if(i) x.lineTo(p[0], p[1]); else x.moveTo(p[0], p[1]); }); x.stroke();
+      x.globalAlpha = Math.min(1, o.a*1.5); pts.forEach(function(p){ dot(x, p[0], p[1], o.lw*3.2); });
+      dot(x, cx, cy, o.lw*2);
+    },
+    // squares, each turned by one small angle and shrunk to fit inside the last; the angle tightens and eases as the stack turns a quarter
+    whirl: function(x, W, H, u, s, o, sp){
+      var cx = W*0.56, cy = H*0.46, r = s*1.25, a0 = 7 + 3*Math.sin(sp.A0), al = (7.6 + 1.8*swing(u, sp, (a0 - 7.6)/1.8))*Math.PI/180, base = 0.3 + sp.A0/4 + TAU*u/4;
+      var k = 1/(Math.cos(al) + Math.sin(al));
+      for(var i = 0; i < 34; i++){ x.beginPath(); for(var j = 0; j < 4; j++){ var a = base + i*al + j*TAU/4 + TAU/8, px = cx + r*Math.cos(a), py = cy + r*Math.sin(a); if(j) x.lineTo(px, py); else x.moveTo(px, py); } x.closePath(); x.stroke(); r *= k; }
+    },
+    // two sets of parallel lines, spaced 2 to 3, a few degrees apart; the wider set slides one space, and the bands between them travel far
+    moire: function(x, W, H, u, s, o, sp){
+      var d = s*0.034, far = W + H;
+      [[0.36, d, 0], [0.36 + (5 + 2.2*swing(u, sp))*Math.PI/180, d*1.5, fr(u)]].forEach(function(q){
+        var c = Math.cos(q[0]), sn = Math.sin(q[0]), n = Math.ceil(far/q[1]);
+        for(var i = -n; i <= n; i++){ var ox = W/2 - sn*(i + q[2])*q[1], oy = H/2 + c*(i + q[2])*q[1]; seg(x, ox - c*far, oy - sn*far, ox + c*far, oy + sn*far); }
+      });
+    },
+    // twelve circles, each touching its neighbours and two unseen circles; the ring turns as one and every circle takes the next one's place
+    chain: function(x, W, H, u, s, o, sp){
+      var n = 12, sn = Math.sin(Math.PI/n), R = 1, r = R*(1 - sn)/(1 + sn), m = (R + r)/2, rho = (R - r)/2, ox = 0.34, oy = 0.12, A = sp.A0 + TAU*u*(sp.steps || 1);
+      function inv(cx, cy, cr){ var dx = cx - ox, dy = cy - oy, q = dx*dx + dy*dy - cr*cr, f = 1/q; return [ox + dx*f, oy + dy*f, Math.abs(f)*cr]; }
+      var out = inv(0, 0, r), sc = s*0.46/out[2], tx = W*0.47, ty = H*0.52;
+      var all = [[0, 0, R], [0, 0, r]];
+      for(var i = 0; i < n; i++){ var a = i/n*TAU + A/n; all.push([m*Math.cos(a), m*Math.sin(a), rho]); }
+      all.forEach(function(c, i){ var v = inv(c[0], c[1], c[2]); x.globalAlpha = o.a*(i < 2 ? 0.55 : 1); circle(x, tx + (v[0] - out[0])*sc, ty + (v[1] - out[1])*sc, v[2]*sc); });
+    },
+    // a rose of 3 against 4 that is always being drawn: the pen runs round the closed curve and the oldest stretch lifts away ahead of it
+    rose: function(x, W, H, u, s, o, sp){
+      var ph0 = sp.A0/TAU, pr = Math.min(1, ph0/0.62); pr = pr*pr*(3 - 2*pr);
+      var cx = W*0.5, cy = H*0.52, R = s*0.74, N = 900, len = pr, fade = 0.07, head = fr(len + u), CH = 30;
+      [1, 0.75, 0.5].forEach(function(k, j){
+        function pt(q){ var th = fr(q)*TAU*4, r = R*k*Math.cos(0.75*th + j*0.4); return [cx + r*Math.cos(th), cy + r*Math.sin(th)]; }
+        function run(a, b, al){ var n = Math.max(2, Math.ceil((b - a)*N)), p; x.globalAlpha = al; x.beginPath(); for(var i = 0; i <= n; i++){ p = pt(a + (b - a)*i/n); if(i) x.lineTo(p[0], p[1]); else x.moveTo(p[0], p[1]); } x.stroke(); }
+        var base = o.a*(1 - j*0.22), tail = head - len, f = fade;
+        x.lineCap = 'butt';
+        for(var c = 0; c < CH; c++){ run(tail + f*c/CH, tail + f*(c + 1)/CH, base*(c + 0.5)/CH); }
+        x.lineCap = 'round';
+        run(tail + f, head, base);
+      });
+    },
+    // straight lines strung between two ellipses of 3:4, the lower ring turned against the upper; the twist tightens and eases as the rings turn
+    ruled: function(x, W, H, u, s, o, sp){
+      var n = 48, w0 = 1.9 + 0.55*Math.sin(sp.A0), tw = 2.1 + 0.33*swing(u, sp, (w0 - 2.1)/0.33), cx = W*0.5, y0 = H*0.06, y1 = H*0.94, rx0 = s*0.585, rx1 = s*0.78, ry = s*0.11, A = sp.A0 + TAU*u*(sp.steps || 3);
+      for(var i = 0; i < n; i++){ var a = i/n*TAU + A/n, b = a + tw;
+        seg(x, cx + rx0*Math.cos(a), y0 + ry*Math.sin(a), cx + rx1*Math.cos(b), y1 + ry*Math.sin(b)); }
+      x.globalAlpha = o.a*0.6; x.beginPath(); x.ellipse(cx, y0, rx0, ry, 0, 0, TAU); x.stroke(); x.beginPath(); x.ellipse(cx, y1, rx1, ry, 0, 0, TAU); x.stroke();
+    },
+    // a lattice of triangles; one signal runs along its lines from node to node, and each node lights as the signal reaches it
+    lattice: function(x, W, H, u, s, o, sp){
+      var q = s*0.105, hh = q*Math.sqrt(3)/2, far = W + H, i;
+      x.globalAlpha = o.a*0.8;
+      for(var k = 0; k < 3; k++){ var an = k*Math.PI/3, c = Math.cos(an), sn = Math.sin(an), n = Math.ceil(far/hh);
+        for(i = -n; i <= n; i++){ var ox = W*0.5 - sn*i*hh, oy = H*0.5 + c*i*hh; seg(x, ox - c*far, oy - sn*far, ox + c*far, oy + sn*far); } }
+      var nodes = [[-2, -1], [1, -2], [3, 0], [0, 1], [-3, 2], [2, 2], [-1, 3], [4, -3]], M = nodes.length;
+      function P(a){ return [W*0.5 + (a[0] + a[1]*0.5)*q, H*0.5 + a[1]*hh]; }
+      if(!sp._path){
+        // the route: from each node to the next along lattice lines only, the slanted leg first
+        var pts = [], at = [], len = 0, first = Math.round(sp.A0/TAU*M) % M;
+        for(i = 0; i < M; i++){ var a = nodes[(first + i) % M], b = nodes[(first + i + 1) % M], dq = b[0] - a[0], dr = b[1] - a[1], mid;
+          at.push(len); pts.push([a[0], a[1], len]);
+          if(dq*dr < 0){ var m = Math.min(Math.abs(dq), Math.abs(dr)), sg = dq > 0 ? 1 : -1; mid = [a[0] + sg*m, a[1] - sg*m]; len += m; if(mid[0] !== b[0] || mid[1] !== b[1]){ pts.push([mid[0], mid[1], len]); len += Math.abs(b[0] - mid[0]) + Math.abs(b[1] - mid[1]); } }
+          else { if(dq !== 0){ mid = [b[0], a[1]]; len += Math.abs(dq); if(dr !== 0) pts.push([mid[0], mid[1], len]); } len += Math.abs(dr); }
+        }
+        pts.push([nodes[first][0], nodes[first][1], len]);
+        sp._path = { pts: pts, at: at, len: len, first: first };
+      }
+      var path = sp._path, L = path.len, SIG = 3, TL = 3.2, CH = 32, sig = [];
+      for(i = 0; i < SIG; i++) sig.push(fr(u + i/SIG)*L);
+      function where(d){ d = ((d % L) + L) % L; for(var j = 0; j < path.pts.length - 1; j++){ var a = path.pts[j], b = path.pts[j + 1]; if(d <= b[2] + 1e-9){ var f = (d - a[2])/Math.max(1e-9, b[2] - a[2]); return P([a[0] + (b[0] - a[0])*f, a[1] + (b[1] - a[1])*f]); } } return P(path.pts[0]); }
+      // three signals, a third of the route apart; each lights the stretch of line it has just run along, brightest at its head
+      x.lineCap = 'butt'; x.lineWidth = o.lw*2.2;
+      sig.forEach(function(pos){
+        for(var i = 0; i < CH; i++){ var d0 = pos - TL*(1 - i/CH), d1 = pos - TL*(1 - (i + 1)/CH), cuts = [d0];
+          path.pts.forEach(function(p){ [p[2], p[2] - L].forEach(function(v){ if(v > d0 + 1e-9 && v < d1 - 1e-9) cuts.push(v); }); }); cuts.push(d1); cuts.sort(function(a, b){ return a - b; });
+          x.globalAlpha = Math.min(1, o.a*2.6*Math.pow((i + 0.5)/CH, 1.5)); x.beginPath(); cuts.forEach(function(v, j){ var p = where(v); if(j) x.lineTo(p[0], p[1]); else x.moveTo(p[0], p[1]); }); x.stroke(); }
+        var h = where(pos); x.globalAlpha = Math.min(1, o.a*2.8); dot(x, h[0], h[1], o.lw*2.4);
+      });
+      x.lineCap = 'round'; x.lineWidth = o.lw;
+      nodes.forEach(function(nd, j){ var p = P(nd), at = path.at[(j - path.first + M) % M], w = 0;
+        sig.forEach(function(pos){ var dd = Math.abs(pos - at); dd = Math.min(dd, L - dd); w = Math.max(w, Math.exp(-dd*dd/1.4)); });
+        x.globalAlpha = Math.min(1, o.a*(0.55 + 1.6*w)); dot(x, p[0], p[1], o.lw*(2.2 + 2.6*w)); });
+    },
+    // straight lines strung between two edges, so that a curve appears where none is drawn; three sets, sized 2:3:4. Each line leaves the upright edge and lies down along the bottom one
+    strung: function(x, W, H, u, s, o, sp){
+      [[0.5, 30, 2], [0.75, 45, 3], [1.0, 60, 4]].forEach(function(q, j){ var L = s*1.18*q[0], n = q[1], f = fr(q[2]*u);
+        x.globalAlpha = o.a*(0.55 + 0.45*(j/2));
+        for(var i = 0; i <= n; i++){ var k = (i + f)/n; if(k > 1) continue; seg(x, 0, H - L*(1 - k), L*k, H); }
+      });
+    },
+    // rings about one centre, their radii in the steps 1/2, 2/3, 3/4, 4/5 ... of the largest; one ripple passes out through them as the spokes turn a step
+    rings: function(x, W, H, u, s, o, sp){
+      var cx = W*0.66, cy = H*0.36, R = s*0.86, A = sp.A0 + TAU*u;
+      for(var n = 1; n <= 26; n++){ var r = R*n/(n + 1)*(1 + 0.012*Math.sin(A + n*0.5)); circle(x, cx, cy, r); }
+      x.globalAlpha = o.a*0.7; for(var i = 0; i < 12; i++){ var a = i/12*TAU + A/12; seg(x, cx + R*0.5*Math.cos(a), cy + R*0.5*Math.sin(a), cx + R*Math.cos(a), cy + R*Math.sin(a)); }
+    }
+  };
+  // the place each drawing held in the library picture: 30 seconds into its old loop
+  function draw(x, W, H, u, spec, px){
+    var f = D[spec.d]; if(!f) return;
+    if(spec.A0 == null){ var loop = spec.loop || 80; spec.A0 = TAU*(((30 + (spec.t0 || 0)) % loop)/loop); }
+    var s = Math.min(W, H);
+    var o = { a: spec.a == null ? 0.5 : spec.a, lw: px*Math.max(0.75, Math.min(1.25, s/px/640))*(spec.w || 1) };
+    x.save();
+    if(spec.flip){ x.translate(W, 0); x.scale(-1, 1); }
+    x.lineWidth = o.lw; x.lineCap = 'round'; x.lineJoin = 'round'; x.globalAlpha = o.a;
+    var col = spec.ink === 'dark' ? '#2A1512' : (spec.ink === 'orange' ? '#F04912' : '#FFF4E4');
+    x.strokeStyle = col; x.fillStyle = col;
+    f(x, W, H, u, s, o, spec);
+    x.restore();
+  }
+  return { draw: draw };
+})();
+
+// One WebGL context paints every panel of the tile; each panel is a plain 2D canvas that receives its picture and then its lines.
+var Film = (function(){
+  var NOLINES = new URLSearchParams(location.search).get('lines') === 'off';   // for films: the lines are drawn over the picture afterwards
+  var HOLD = new URLSearchParams(location.search).get('grain') === 'hold';   // for films: the grain holds still so that it survives compression
+  var glc = null, gl = null, hasFloat = false, cache = new Map(), tiles = [], fixedT = null, t0 = 0, started = false;
+  var VS3 = '#version 300 es\nin vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
+  var VS1 = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
+  var HASH = 'float h11(float p){p=fract(p*.1031);p*=p+33.33;p*=p+p;return fract(p);}\n'
+    + 'float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}\n'
+    + 'float vn(vec2 p){vec2 i=floor(p),f=fract(p);f=f*f*f*(f*(f*6.-15.)+10.);return mix(mix(h12(i),h12(i+vec2(1,0)),f.x),mix(h12(i+vec2(0,1)),h12(i+vec2(1,1)),f.x),f.y);}\n'
+    + 'float sn(vec2 p){return vn(p)*2.-1.;}\n'
+    + 'mat2 rot(float a){float c=cos(a),s=sin(a);return mat2(c,-s,s,c);}\n';
+  var POST = '#version 300 es\nprecision highp float;\nuniform sampler2D u_scene;uniform vec2 u_res;uniform float u_frame;uniform float u_grain;out vec4 o;\n'
+  + 'float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}\n'
+  + 'void main(){vec2 uv=gl_FragCoord.xy/u_res;vec3 c=texture(u_scene,uv).rgb;\n'
+  + ' vec3 b=vec3(0.);float ws=0.;\n'
+  + ' for(int l=2;l<=7;l++){float fl=float(l);vec2 tx=exp2(fl)/u_res*0.5;float w=1./(fl-0.6);\n'
+  + '  b+=w*0.25*(textureLod(u_scene,uv+tx*vec2(1.,1.),fl).rgb+textureLod(u_scene,uv+tx*vec2(-1.,1.),fl).rgb+textureLod(u_scene,uv+tx*vec2(1.,-1.),fl).rgb+textureLod(u_scene,uv+tx*vec2(-1.,-1.),fl).rgb);ws+=w;}\n'
+  + ' b/=ws;c=mix(c,b,0.11)+max(b-0.16,0.)*vec3(0.42,0.26,0.16);\n'
+  + ' vec2 v=(uv-.5)*vec2(max(u_res.x/u_res.y,1.),max(u_res.y/u_res.x,1.));c*=1.-0.30*pow(dot(v,v),1.15);\n'
+  + ' c=c/(1.+0.10*c);c=pow(max(c,0.),vec3(1./2.2));\n'
+  + ' float gs=max(1.,min(u_res.x,u_res.y)/820.);vec2 gp=floor(gl_FragCoord.xy/gs);\n'
+  + ' float n=h12(gp+u_frame*17.13)+h12(gp*1.7+91.3+u_frame*5.71)-1.;\n'
+  + ' float n2=h12(floor(gp*.5)+u_frame*3.1+40.)-.5;\n'
+  + ' float lum=dot(c,vec3(.3,.5,.2));float amp=u_grain*(0.026+0.058*sqrt(lum))*(1.-0.45*smoothstep(.75,1.,lum));\n'
+  + ' c+=(n*0.85+n2*0.5)*amp*vec3(1.,.96,.92);\n'
+  + ' o=vec4(c,1.);}';
+  // a soft, out-of-focus colour field: a ground and up to four lights, mixed in linear light, with film grain. The lights hold still; only the grain is redrawn.
+  var FIELD = '#version 300 es\nprecision highp float;\nuniform vec2 u_res;uniform float u_ph;uniform float u_frame;uniform vec3 u_bg;uniform vec3 u_c[4];uniform vec4 u_b[4];uniform vec4 u_m[4];uniform vec4 u_k;out vec4 o;\n'
+  + 'const float TAU=6.2831853;\n' + HASH
+  + 'void main(){vec2 fc=gl_FragCoord.xy;float unit=min(u_res.x,u_res.y);vec2 p=(fc-.5*u_res)/unit;\n'
+  + ' float a=TAU*u_ph;vec2 cir=vec2(cos(a),sin(a));\n'
+  + ' vec2 w=vec2(sn(p*u_k.y+u_k.z+cir*.32),sn(p*u_k.y+u_k.z+17.3+cir.yx*.32));\n'
+  + ' vec2 w2=vec2(sn(p*u_k.y*2.6+u_k.z*1.3+5.+cir*.22),sn(p*u_k.y*2.6+9.1-cir*.22));\n'
+  + ' vec2 pw=p+u_k.x*(w+.3*w2);\n'
+  + ' vec3 col=u_bg;\n'
+  + ' for(int i=0;i<4;i++){vec4 b=u_b[i];vec4 m=u_m[i];if(m.w<=0.)continue;\n'
+  + '  vec2 c=(b.xy-.5)*u_res/unit;c+=m.y*vec2(cos(a+m.z*TAU),sin(a+m.z*TAU*1.7+1.));\n'
+  + '  vec2 d=rot(m.x)*(pw-c)/b.zw;float g=exp(-dot(d,d)*1.25);\n'
+  + '  float breathe=1.+.08*sin(a+float(i)*2.1+m.z*9.);\n'
+  + '  col=mix(col,u_c[i],clamp(m.w*g*breathe,0.,1.));}\n'
+  + ' vec3 c=pow(max(col,0.),vec3(1./2.2));\n'
+  + ' float gs=max(1.,unit/760.);vec2 gp=floor(fc/gs);\n'
+  + ' float n=h12(gp+u_frame*17.13)+h12(gp*1.7+91.3+u_frame*5.71)-1.;float n2=h12(floor(gp*.5)+u_frame*3.1+40.)-.5;\n'
+  + ' float lum=dot(c,vec3(.3,.5,.2));float amp=u_k.w*(0.03+0.062*sqrt(lum))*(1.-0.35*smoothstep(.8,1.,lum));\n'
+  + ' c+=(n*0.85+n2*0.55)*amp*vec3(1.,.96,.92);\n'
+  + ' o=vec4(c,1.);}';
+
+  function init(){
+    if(gl) return true;
+    glc = document.createElement('canvas'); glc.width = 16; glc.height = 16;
+    gl = glc.getContext('webgl2', {antialias:false, alpha:false, depth:false, stencil:false, preserveDrawingBuffer:true, powerPreference:'high-performance'});
+    if(!gl) return false;
+    hasFloat = !!gl.getExtension('EXT_color_buffer_float');
+    gl.getExtension('OES_texture_float_linear');
+    var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1,3,-1,-1,3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    return true;
+  }
+  function sh(type, src){ var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if(!gl.getShaderParameter(s, gl.COMPILE_STATUS)){ var m = gl.getShaderInfoLog(s); console.error(m); window.__glerr = (window.__glerr||'') + m; } return s; }
+  function prog(fs){
+    var p = cache.get(fs); if(p) return p;
+    var es3 = fs.lastIndexOf('#version 300 es', 0) === 0;
+    var pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, es3 ? VS3 : VS1)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(pr, 0, 'a'); gl.linkProgram(pr);
+    if(!gl.getProgramParameter(pr, gl.LINK_STATUS)){ window.__glerr = (window.__glerr||'') + gl.getProgramInfoLog(pr); }
+    p = { p: pr, u: {} }; cache.set(fs, p); return p;
+  }
+  function U(p, n){ var l = p.u[n]; if(l === undefined){ l = p.u[n] = gl.getUniformLocation(p.p, n); } return l; }
+  function lin(hex){ return [1,3,5].map(function(i){ return Math.pow(parseInt(hex.slice(i,i+2),16)/255, 2.2); }); }
+
+  function size(tl){
+    var r = tl.canvas.getBoundingClientRect();
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var cap = tl.maxPixels || 1500000;
+    var k = Math.min(1, Math.sqrt(cap/Math.max(1, r.width*r.height*dpr*dpr)));
+    var w = Math.max(2, Math.round(r.width*dpr*k)), h = Math.max(2, Math.round(r.height*dpr*k));
+    if(tl.canvas.width !== w || tl.canvas.height !== h){ tl.canvas.width = w; tl.canvas.height = h; }
+    tl.w = w; tl.h = h; tl.css = r.width;
+    if(glc.width < w || glc.height < h){ glc.width = Math.max(glc.width, w); glc.height = Math.max(glc.height, h); }
+  }
+  // t runs from 0 to LOOP; u is the place in the loop. Every picture starts from the moment it held in the library, and film grain steps twelve times a second.
+  function drawStudy(tl, t, u){
+    var d = tl.def, W = tl.w, H = tl.h;
+    if(!tl.tex){ tl.tex = gl.createTexture(); tl.fbo = gl.createFramebuffer(); tl.P = new Float32Array(32); tl.P.set(d.params); }
+    gl.bindTexture(gl.TEXTURE_2D, tl.tex);
+    if(tl.tw !== W || tl.th !== H){
+      tl.tw = W; tl.th = H;
+      if(hasFloat) gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, W, H, 0, gl.RGBA, gl.HALF_FLOAT, null);
+      else gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, W, H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, tl.fbo);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tl.tex, 0);
+    }
+    var ph0 = (30 % d.loop)/d.loop, ph = (ph0 + u) % 1;
+    var s = prog(d.fs), post = prog(POST);
+    gl.viewport(0, 0, W, H);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, tl.fbo);
+    gl.useProgram(s.p);
+    gl.uniform2f(U(s,'u_res'), W, H); gl.uniform1f(U(s,'u_time'), ph); gl.uniform1fv(U(s,'u_P'), tl.P);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.bindTexture(gl.TEXTURE_2D, tl.tex); gl.generateMipmap(gl.TEXTURE_2D);
+    gl.useProgram(post.p);
+    gl.uniform1i(U(post,'u_scene'), 0); gl.uniform2f(U(post,'u_res'), W, H);
+    gl.uniform1f(U(post,'u_frame'), Math.floor(ph0*d.loop*12) + (HOLD ? 0 : Math.floor(t*12))); gl.uniform1f(U(post,'u_grain'), 1);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function drawNeon(tl, t, u){
+    var d = tl.def, s = prog(d.fs);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, tl.w, tl.h); gl.useProgram(s.p);
+    gl.uniform2f(U(s,'u_res'), tl.w, tl.h); gl.uniform1f(U(s,'u_time'), (6 + 8*u) % 8); gl.uniform1fv(U(s,'u_p'), new Float32Array(d.params));
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function drawField(tl, t, u){
+    var d = tl.def, s = prog(FIELD);
+    if(!tl.fu){
+      var c = new Float32Array(12), b = new Float32Array(16), m = new Float32Array(16);
+      (d.lights || []).slice(0, 4).forEach(function(L, i){ c.set(lin(L.c), i*3); b.set([L.x, L.y, L.rx, L.ry], i*4); m.set([L.a || 0, L.drift == null ? .05 : L.drift, L.ph == null ? i*.27 : L.ph, L.s == null ? 1 : L.s], i*4); });
+      tl.fu = { c: c, b: b, m: m, bg: lin(d.bg) };
+    }
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, tl.w, tl.h); gl.useProgram(s.p);
+    gl.uniform2f(U(s,'u_res'), tl.w, tl.h); gl.uniform1f(U(s,'u_ph'), 30/36);
+    gl.uniform1f(U(s,'u_frame'), 120 + (HOLD ? 0 : Math.floor(t*12)));
+    gl.uniform3fv(U(s,'u_bg'), tl.fu.bg); gl.uniform3fv(U(s,'u_c'), tl.fu.c); gl.uniform4fv(U(s,'u_b'), tl.fu.b); gl.uniform4fv(U(s,'u_m'), tl.fu.m);
+    gl.uniform4f(U(s,'u_k'), d.warp == null ? .16 : d.warp, d.wf || 1.3, d.seed || 1, d.grain == null ? 1 : d.grain);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function drawStipple(tl, t, u){
+    var d = tl.def, s = prog(STIPPLE_FS), v = d.view || [0,0,1,0];
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null); gl.viewport(0, 0, tl.w, tl.h); gl.useProgram(s.p);
+    gl.uniform2f(U(s,'u_res'), tl.w, tl.h); gl.uniform1f(U(s,'u_t'), 30 + 24*u); gl.uniform1f(U(s,'u_frame'), 360 + (HOLD ? 0 : Math.floor(t*12)));
+    gl.uniform1i(U(s,'u_form'), d.form || 0); gl.uniform4f(U(s,'u_view'), v[0], v[1], v[2], v[3]);
+    var px = tl.w/Math.max(1, tl.css);
+    gl.uniform1f(U(s,'u_cell'), (d.cell || 2.2)*px*Math.max(.8, Math.min(1.5, tl.css/1100)));
+    gl.uniform3fv(U(s,'u_bg'), lin(d.bg || PALETTE.plum)); gl.uniform3fv(U(s,'u_dot'), lin(d.dot || PALETTE.sand)); gl.uniform3fv(U(s,'u_warm'), lin(d.warm || PALETTE.sienna));
+    gl.uniform1f(U(s,'u_gain'), d.gain == null ? 1 : d.gain);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+  function render(tl, t){
+    t = ((t % LOOP) + LOOP) % LOOP; var u = t/LOOP;
+    size(tl);
+    var x = tl.ctx; x.setTransform(1,0,0,1,0,0); x.globalAlpha = 1; x.globalCompositeOperation = 'copy';
+    // with the grain held, a colour field is the same picture all the way round, so it is painted once and kept
+    var keep = HOLD && tl.kind === 'field';
+    if(keep && tl.bg && tl.bg.width === tl.w && tl.bg.height === tl.h){ x.drawImage(tl.bg, 0, 0); }
+    else {
+      if(tl.kind === 'study') drawStudy(tl, t, u); else if(tl.kind === 'neon') drawNeon(tl, t, u); else if(tl.kind === 'stipple') drawStipple(tl, t, u); else drawField(tl, t, u);
+      x.drawImage(glc, 0, glc.height - tl.h, tl.w, tl.h, 0, 0, tl.w, tl.h);
+      if(keep){ tl.bg = document.createElement('canvas'); tl.bg.width = tl.w; tl.bg.height = tl.h; tl.bg.getContext('2d').drawImage(tl.canvas, 0, 0); }
+    }
+    x.globalCompositeOperation = 'source-over';
+    if(tl.lines && !NOLINES){ Lines.draw(x, tl.w, tl.h, u, tl.lines, tl.w/Math.max(1, tl.css)); }
+  }
+  var last = -1, seen = true;
+  function tick(now){
+    requestAnimationFrame(tick);
+    if(document.hidden || !seen || now - last < 33) return;
+    last = now;
+    var t = (now - t0)/1000;
+    for(var i = 0; i < tiles.length; i++) render(tiles[i], t);
+  }
+  function add(canvas, kind, def, opts){
+    opts = opts || {};
+    if(!init()){ canvas.style.background = PALETTE.plum; return null; }
+    var tl = { canvas: canvas, ctx: canvas.getContext('2d'), kind: kind, def: def, lines: opts.lines ? Object.assign({}, opts.lines) : null, maxPixels: opts.maxPixels };
+    tiles.push(tl); return tl;
+  }
+  function start(t){
+    fixedT = (t === undefined) ? null : t;
+    if(started) return; started = true;
+    var all = function(){ tiles.forEach(function(tl){ render(tl, fixedT || 0); }); };
+    window.__at = function(tt){ fixedT = tt; all(); };
+    window.__panels = function(){ return tiles.map(function(tl){ var r = tl.canvas.getBoundingClientRect(); return { x: r.left, y: r.top, w: r.width, h: r.height, cw: tl.w, ch: tl.h, kind: tl.kind, lines: tl.lines }; }); };
+    if(fixedT !== null){ all(); window.addEventListener('resize', all); return; }
+    if('IntersectionObserver' in window){ new IntersectionObserver(function(es){ seen = es[es.length-1].isIntersecting; }, { rootMargin: '120px' }).observe(document.documentElement); }
+    t0 = performance.now(); all();
+    requestAnimationFrame(tick);
+  }
+  return { add: add, start: start, tiles: tiles };
+})();
+function mountVisual(el, v){
+  if(v.k === 'collage'){
+    el.classList.add('collage'); el.style.gridTemplateColumns = v.cols; el.style.gridTemplateRows = v.rows;
+    v.cells.forEach(function(c){ var d = document.createElement('div'); d.className = 'rect'; d.style.gridArea = c.area; el.appendChild(d); mountVisual(d, c.v); });
+    return;
+  }
+  var c = document.createElement('canvas'); el.appendChild(c);
+  if(v.k === 'study'){ var sd = STUDIES[v.id]; if(v.set){ var pr = sd.params.slice(); while(pr.length < 32) pr.push(0); Object.keys(v.set).forEach(function(i){ pr[+i] = (v.add ? pr[+i] : 0) + v.set[i]; }); sd = { fs: sd.fs, loop: sd.loop, params: pr }; } Film.add(c, 'study', sd); }
+  else if(v.k === 'neon'){ Film.add(c, 'neon', NEON[v.id]); }
+  else if(v.k === 'stipple') Film.add(c, 'stipple', v, { maxPixels: v.maxPixels });
+  else Film.add(c, 'field', v.def, { lines: v.lines });
+}
+(function(){
+  var q = new URLSearchParams(location.search), tq = q.get('t');
+  var t = q.get('still') !== null ? 0 : ((tq !== null && tq !== '' && !isNaN(parseFloat(tq))) ? parseFloat(tq) : null);
+  mountVisual(document.getElementById('tile'), VISUAL);
+  if(t !== null) Film.start(t); else Film.start();
+})();
+
+</script>
+</body>
+</html>
